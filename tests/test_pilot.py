@@ -1,7 +1,10 @@
+import json
+
 import numpy as np
 import pytest
+import requests
+from archetypeai import ApiError
 
-from checks import pilot
 from checks.pilot import (PilotConfig, ServingClient, knn_predict, plan_split, resolve_endpoint,
                           run_pilot, score, windows)
 from checks.static import summarize_shot_file
@@ -77,42 +80,70 @@ def test_run_pilot_refuses_tiny_files(shot_files):
     assert res.verdict == "FAIL" and res.confidence == "refused"
 
 
-def test_embed_group_retries_dropped_connections(monkeypatch):
-    """A reset connection or timeout is retried (with backoff) instead of ending the pilot."""
-    import requests
-    import checks.pilot as pilot
-    monkeypatch.setattr(pilot.time, "sleep", lambda s: None)
+OK = {"response": {"success": True, "response": [[0.0] * 768]}}
+
+
+def http(status, body):
+    r = requests.Response()
+    r.status_code, r._content = status, json.dumps(body).encode()
+    return r
+
+
+def wire(monkeypatch, *replies):
+    """Play `replies` (a response, or an exception to raise) at the HTTP layer, under the client."""
+    sent, replies = [], list(replies)
+
+    def post(url, data=None, headers=None, timeout=None):
+        sent.append((url, headers))
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr("time.sleep", lambda s: None)
     c = ServingClient("k", "https://x.example")
-    c.session_id = "ses_x"
-    calls = []
+    c.session_id, c._values = "ses_x", {"window_size": 16, "step_size": 16}
+    return c, sent
 
-    def flaky_post(path, body=None):
-        calls.append(path)
-        if len(calls) == 1:
-            raise requests.exceptions.ChunkedEncodingError("Connection broken: reset by peer")
-        if len(calls) == 2:
-            raise requests.exceptions.ConnectionError("connection refused")
-        return {"response": {"success": True, "response": [[0.0] * pilot.EMBED_DIM]}}
 
-    monkeypatch.setattr(c, "_post", flaky_post)
-    assert len(c._embed_group([[0.0] * 16])) == pilot.EMBED_DIM
-    assert len(calls) == 3
+def test_embed_group_retries_dropped_connections(monkeypatch):
+    """A reset connection, a timeout or a busy server is retried instead of ending the pilot."""
+    c, sent = wire(monkeypatch, requests.exceptions.ConnectionError("reset by peer"),
+                   requests.exceptions.ReadTimeout("read timed out"), http(503, {}), http(200, OK))
+    assert len(c._embed_group([[0.0] * 16])) == 768
+    assert len(sent) == 4
+    assert all(h["X-Atai-Client"] == "agent_skills" and h["Authorization"] == "Bearer k" for _, h in sent)
 
 
 def test_embed_group_gives_up_after_retries(monkeypatch):
-    import requests
-    import pytest
-    import checks.pilot as pilot
-    monkeypatch.setattr(pilot.time, "sleep", lambda s: None)
-    c = ServingClient("k", "https://x.example")
-    c.session_id = "ses_x"
-
-    def always_down(path, body=None):
-        raise requests.exceptions.Timeout("read timed out")
-
-    monkeypatch.setattr(c, "_post", always_down)
-    with pytest.raises(RuntimeError, match="after 4 tries"):
+    c, sent = wire(monkeypatch, requests.exceptions.ReadTimeout("read timed out"))
+    with pytest.raises(ApiError):
         c._embed_group([[0.0] * 16])
+    assert len(sent) == 4
+
+
+def test_bad_request_is_not_retried(monkeypatch):
+    c, sent = wire(monkeypatch, http(400, {"errors": [{"code": "bad_request", "message": "no"}]}))
+    with pytest.raises(ApiError):
+        c._embed_group([[0.0] * 16])
+    assert len(sent) == 1
+
+
+def test_ended_session_is_reopened(monkeypatch):
+    c, sent = wire(monkeypatch, http(409, {"errors": [{"code": "session_not_running"}]}),
+                   http(201, {"id": "ses_y"}), http(200, OK))
+    assert len(c._embed_group([[0.0] * 16])) == 768
+    assert [u.split("/inference/")[1] for u, _ in sent] == ["sessions/ses_x/query", "sessions", "sessions/ses_y/query"]
+    assert c.session_id == "ses_y"
+
+
+def test_opening_a_session_is_not_repeated(monkeypatch):
+    """The first try may have opened one."""
+    c, sent = wire(monkeypatch, requests.exceptions.ReadTimeout("read timed out"))
+    with pytest.raises(ApiError):
+        c.open_session(16)
+    assert len(sent) == 1
 
 
 def test_choose_endpoint_defaults_to_production():
@@ -123,9 +154,7 @@ def test_choose_endpoint_defaults_to_production():
 
 
 def test_choose_endpoint_precedence_and_names():
-    from checks.pilot import TRIAL_ENDPOINT, choose_endpoint, is_free_trial
+    from checks.pilot import TRIAL_ENDPOINT, choose_endpoint
     assert choose_endpoint(None, "https://other.example") == "https://other.example/api"   # .env
     assert choose_endpoint("https://flag.example/api", "https://other.example") == "https://flag.example/api"
     assert choose_endpoint("TRIAL", "https://other.example") == TRIAL_ENDPOINT              # flag wins, any case
-    assert is_free_trial(choose_endpoint("trial", None))
-    assert not is_free_trial(choose_endpoint(None, None))

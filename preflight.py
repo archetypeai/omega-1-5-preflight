@@ -16,7 +16,7 @@ import warnings
 # Must run before `requests` (indirectly imported below) pulls in urllib3.
 warnings.filterwarnings("ignore", module="urllib3")
 
-from checks.pilot import PilotConfig, ServingClient, choose_endpoint, is_free_trial, run_pilot
+from checks.pilot import PilotConfig, ServingClient, choose_endpoint, run_pilot
 from checks.static import FAIL, PASS, WARN, CheckResult, run_all_static_checks
 
 
@@ -133,11 +133,6 @@ def main() -> int:
         print(f"{COLOR[FAIL]}[FAIL]{COLOR['reset']} ATAI_API_KEY not set (check {args.env}).")
         return 1
     api_endpoint = choose_endpoint(args.endpoint, os.environ.get("ATAI_API_ENDPOINT"))
-    if is_free_trial(api_endpoint):
-        print(f"{COLOR[FAIL]}[FAIL]{COLOR['reset']} The free trial ({api_endpoint}) doesn't serve "
-              "omega-embedding, so the pilot can't run there. Use a production key and endpoint; "
-              "the static checks above need no API.")
-        return 1
 
     print()
     print("[B] Pilot run")

@@ -28,7 +28,9 @@ The `.env` file wins over variables already exported in your shell, so an `ATAI_
 
 The pilot runs on production (`https://platform.u1.archetypeai.app/api`) unless you choose otherwise. The endpoint comes from, in order: `--endpoint` (`prod`, `trial`, or any deployment's full URL), then `ATAI_API_ENDPOINT` in `.env`, then production.
 
-The pilot needs a production API key: the free trial (`try.archetypeai.app`) doesn't serve `omega-embedding`, so `--endpoint trial` stops before the pilot with a message saying so. The static checks need no key.
+The pilot also runs on the free trial: `--endpoint trial`, with a free-trial key. The free trial is performance-limited, so expect it to take longer. The static checks need no key.
+
+The pilot calls the platform with the official Python client, [`archetypeai`](https://github.com/archetypeai/python-client).
 
 ## Example data
 

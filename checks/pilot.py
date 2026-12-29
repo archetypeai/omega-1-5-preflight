@@ -13,20 +13,19 @@ from __future__ import annotations
 import csv
 import json
 import re
-import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 import numpy as np
-import requests
+from archetypeai import ApiError, ArchetypeAI
 
 from checks.static import BYTES_PER_VALUE, MAX_REQUEST_BYTES
 
 MODEL = "omega-embedding"   # Omega 1.5 on the Inference API
 EMBED_DIM = 768             # per channel
-RETRIES = 4
-RETRY_BACKOFF_SEC = 2.0  # doubles after each failed try: 2 s, 4 s, 8 s
+RETRIES = 4                 # attempts per query, on a dropped connection or a busy server
 
 
 @dataclass
@@ -124,11 +123,6 @@ def choose_endpoint(flag: Optional[str], env_value: Optional[str]) -> str:
     return resolve_endpoint(NAMED_ENDPOINTS.get(raw.strip().lower(), raw))
 
 
-def is_free_trial(endpoint: str) -> bool:
-    """The free trial doesn't serve omega-embedding, so the pilot can't run there."""
-    return "//try.archetypeai.app" in endpoint
-
-
 def resolve_endpoint(raw: str) -> str:
     """Accept a bare root, a /vX.Y suffix, or /api itself; return '<root>/api'."""
     base = re.sub(r"/api(/lens)?$", "", (raw or "").rstrip("/"))
@@ -143,22 +137,30 @@ class ServingClient:
 
     def __init__(self, api_key: str, endpoint: str, timeout: int = 70):
         self.base = resolve_endpoint(endpoint)
-        self.headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        self.timeout = timeout
+        self.client = ArchetypeAI(api_key, api_endpoint=self.base, client="agent_skills",
+                                  request_timeout_sec=timeout, num_retries=RETRIES)
         self.session_id: Optional[str] = None
         self._values: dict = {}
+        self._lock = threading.Lock()
 
     def _post(self, path: str, body: Optional[dict] = None) -> dict:
-        r = requests.post(f"{self.base}{path}", headers=self.headers,
-                          data=json.dumps(body) if body is not None else None, timeout=self.timeout)
-        if r.status_code >= 400:
-            raise RuntimeError(f"HTTP {r.status_code} on {path}: {r.text[:200]}")
-        return r.json() if r.content else {}
+        """Only a query is safe to send again after an unclear failure: a repeat embeds the
+        same window, while a repeated open could leave a second session open."""
+        return self.client.requests_post(
+            f"{self.base}{path}", data_payload=json.dumps(body) if body is not None else b"",
+            additional_headers={"Content-Type": "application/json"}, idempotent=path.endswith("/query"))
 
     def open_session(self, window_size: int) -> str:
         self._values = {"window_size": window_size, "step_size": window_size}
         self.session_id = self._post("/inference/sessions", {"model": MODEL, "values": self._values})["id"]
         return self.session_id
+
+    def _reopen(self, ended: str) -> str:
+        """A session can end at any time. Open one replacement, however many workers notice."""
+        with self._lock:
+            if self.session_id == ended:
+                self.open_session(self._values["window_size"])
+            return self.session_id
 
     def close(self) -> None:
         if self.session_id:
@@ -170,28 +172,20 @@ class ServingClient:
     def _embed_group(self, channels: list) -> list:
         body = {"model": MODEL, "query": "",
                 "events": [{"type": "data.numeric_array", "event_data": {"contents": channels}}]}
-        last: Optional[Exception] = None
-        for attempt in range(RETRIES):
-            if attempt:
-                time.sleep(RETRY_BACKOFF_SEC * 2 ** (attempt - 1))
-            try:
-                out = self._post(f"/inference/sessions/{self.session_id}/query", body)
-                resp = out.get("response") or {}
-                if not resp.get("success"):
-                    raise RuntimeError(f"success=false: {str(resp)[:120]}")
-                rows = resp["response"]
-                if len(rows) != 1 or len(rows[0]) != EMBED_DIM * len(channels):
-                    raise RuntimeError(f"unexpected shape {len(rows)} x {len(rows[0]) if rows else 0}")
-                return rows[0]
-            except requests.RequestException as exc:
-                # A dropped or reset connection, or a timeout: the request may never
-                # have reached the model, so sending it again is safe.
-                last = exc
-            except RuntimeError as exc:
-                last = exc
-                if "session_not_running" in str(exc):
-                    self.open_session(self._values["window_size"])
-        raise RuntimeError(f"embed failed after {RETRIES} tries: {last}")
+        session_id = self.session_id
+        try:
+            out = self._post(f"/inference/sessions/{session_id}/query", body)
+        except ApiError as error:
+            if error.code != "session_not_running":
+                raise
+            out = self._post(f"/inference/sessions/{self._reopen(session_id)}/query", body)
+        resp = out.get("response") or {}
+        if not resp.get("success"):
+            raise RuntimeError(f"success=false: {str(resp)[:120]}")
+        rows = resp["response"]
+        if len(rows) != 1 or len(rows[0]) != EMBED_DIM * len(channels):
+            raise RuntimeError(f"unexpected shape {len(rows)} x {len(rows[0]) if rows else 0}")
+        return rows[0]
 
     def embed_window(self, channels: list) -> list:
         """Embed one [channels x window] window. Channels are split across requests when

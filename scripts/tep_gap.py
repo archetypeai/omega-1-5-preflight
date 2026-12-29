@@ -31,8 +31,8 @@ import pandas as pd
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-from checks.pilot import (ServingClient, choose_endpoint, fit_scaler, is_free_trial,  # noqa: E402
-                          knn_predict, read_matrix, windows)
+from checks.pilot import (ServingClient, choose_endpoint, fit_scaler, knn_predict,  # noqa: E402
+                          read_matrix, windows)
 from checks.static import summarize_shot_file  # noqa: E402
 
 FAULT_ONSET = 160      # Testing split: fault introduced at sample 160
@@ -54,10 +54,11 @@ def load_windows(path, picks, cols, window, mean, std):
     want = {(f, r) for f, r, _ in picks}
     keep = []
     for chunk in pd.read_csv(path, chunksize=500_000):
-        mask = [(f, r) in want for f, r in zip(chunk["faultNumber"], chunk["simulationRun"])]
+        chunk.columns = chunk.columns.str.lower()   # faultNumber or faultnumber, by copy
+        mask = [(f, r) in want for f, r in zip(chunk["faultnumber"], chunk["simulationrun"])]
         if any(mask):
             keep.append(chunk[mask])
-    runs = {k: g.sort_values("sample") for k, g in pd.concat(keep).groupby(["faultNumber", "simulationRun"])}
+    runs = {k: g.sort_values("sample") for k, g in pd.concat(keep).groupby(["faultnumber", "simulationrun"])}
     out = []
     for f, r, s in picks:
         g = runs[(f, r)]
@@ -98,8 +99,6 @@ def main():
     print(f"window={w} step={step}: {len(lib_w)} library windows, {len(test)} test windows")
 
     endpoint = choose_endpoint(a.endpoint, os.environ.get("ATAI_API_ENDPOINT"))
-    if is_free_trial(endpoint):
-        sys.exit(f"The free trial ({endpoint}) doesn't serve omega-embedding; use a production endpoint.")
     print(f"endpoint: {endpoint}")
     client = ServingClient(os.environ["ATAI_API_KEY"], endpoint)
     client.open_session(w)
